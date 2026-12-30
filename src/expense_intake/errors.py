@@ -1,0 +1,24 @@
+"""Domain errors. They know nothing about HTTP; `http.py` maps them to responses."""
+
+
+class DomainError(Exception):
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+class UnauthorizedError(DomainError):
+    pass
+
+
+class NotFoundError(DomainError):
+    pass
+
+
+class ConflictError(DomainError):
+    pass
+
+
+class InvalidInputError(DomainError):
+    pass
