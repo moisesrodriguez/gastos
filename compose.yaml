@@ -45,6 +45,8 @@ services:
     environment:
       <<: [*database, *webhooks]
       PUBLIC_DB_PASSWORD: ${PUBLIC_DB_PASSWORD}
+      RATE_LIMIT_PER_SECOND: ${RATE_LIMIT_PER_SECOND:-50}
+      RATE_LIMIT_BURST: ${RATE_LIMIT_BURST:-100}
     # Lets a webhook point to a server running on this machine.
     extra_hosts: ["host.docker.internal:host-gateway"]
     ports: ["127.0.0.1:8000:8000"]
@@ -85,6 +87,13 @@ services:
     volumes: ["./scripts:/scripts:ro"]
     ports: ["127.0.0.1:9000:9000"]
     init: true
+
+  prometheus:
+    image: prom/prometheus:v3.16.0
+    profiles: ["demo", "monitoring"]
+    command: --config.file=/monitoring/prometheus.yml
+    volumes: ["./monitoring:/monitoring:ro"]
+    ports: ["127.0.0.1:9090:9090"]
 
 volumes:
   db-data:

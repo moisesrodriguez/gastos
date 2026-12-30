@@ -15,5 +15,5 @@ Challenge técnico de backend: API multiempresa para recibir gastos, consultar s
 - La empresa sale siempre de la API key, nunca de un parámetro público.
 - Toda tabla con `company_id` lleva RLS y un test de aislamiento.
 - El cambio de estado y su evento se guardan en la misma transacción.
-- Los logs no incluyen comercio ni monto.
+- Los logs y las métricas no incluyen comercio ni monto. Las etiquetas de métricas tampoco llevan identificadores de gastos.
 - Un commit por cada parte del orden de construcción de `DESIGN.md`.

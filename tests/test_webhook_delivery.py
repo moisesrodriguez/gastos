@@ -9,6 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 from helpers import INVOICED, finish, submit
+from prometheus_client import CollectorRegistry
 from pydantic import SecretStr
 from sqlalchemy import text
 
@@ -26,11 +27,13 @@ TEST_DEADLINE_SECONDS = 15
 def run_worker(worker_db, settings_values):
     """Run the worker until the condition is met, then stop it cleanly."""
 
-    def run(until, retry_delays=RETRY_DELAYS_SECONDS):
+    def run(until, retry_delays=RETRY_DELAYS_SECONDS) -> CollectorRegistry:
+        registry = CollectorRegistry()
+
         async def main():
             sender = WebhookSender(allow_insecure=True, timeout=SEND_TIMEOUT_SECONDS)
             cipher = SecretCipher(SecretStr(settings_values["webhook_encryption_key"]))
-            worker = WebhookWorker(WebhookQueue(worker_db, retry_delays), sender, cipher)
+            worker = WebhookWorker(WebhookQueue(worker_db, retry_delays), sender, cipher, registry)
             stop = asyncio.Event()
             running = asyncio.create_task(worker.run(stop))
             try:
@@ -43,6 +46,7 @@ def run_worker(worker_db, settings_values):
                 await sender.close()
 
         asyncio.run(main())
+        return registry
 
     return run
 
@@ -120,8 +124,15 @@ def test_gives_up_after_the_last_attempt_and_can_be_resent(
     receiver.status = 500
     configure(acme, receiver)
     announce(acme, invoicing)
-    run_worker(until=lambda: statuses(acme) == ["failed"], retry_delays=[0] * 8)
+    metrics = run_worker(until=lambda: statuses(acme) == ["failed"], retry_delays=[0] * 8)
     assert len(receiver.requests) == 9
+    attempts = {
+        status: metrics.get_sample_value(
+            "intake_webhook_attempts_total", {"company_id": str(acme.id), "status": status}
+        )
+        for status in ("pending", "failed")
+    }
+    assert attempts == {"pending": 8, "failed": 1}
 
     receiver.status = 200
     event_id = events(acme)[0]["id"]

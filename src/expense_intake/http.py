@@ -6,6 +6,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
+from prometheus_client import CollectorRegistry
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
@@ -15,8 +16,10 @@ from expense_intake.errors import (
     DomainError,
     InvalidInputError,
     NotFoundError,
+    RateLimitedError,
     UnauthorizedError,
 )
+from expense_intake.metrics import HttpMetricsMiddleware, serve_metrics
 
 logger = logging.getLogger(__name__)
 
@@ -26,6 +29,7 @@ STATUS_BY_ERROR: dict[type[DomainError], int] = {
     NotFoundError: 404,
     ConflictError: 409,
     InvalidInputError: 422,
+    RateLimitedError: 429,
 }
 
 
@@ -33,10 +37,19 @@ def _error_body(code: str, message: str) -> dict:
     return {"error": {"code": code, "message": message}}
 
 
+def _error_headers(error: DomainError) -> dict[str, str]:
+    match error:
+        case UnauthorizedError():
+            return {"WWW-Authenticate": "Bearer"}
+        case RateLimitedError():
+            return {"Retry-After": str(error.retry_after_seconds)}
+        case _:
+            return {}
+
+
 def _handle_domain_error(_: Request, error: DomainError) -> JSONResponse:
     status = STATUS_BY_ERROR[type(error)]
-    headers = {"WWW-Authenticate": "Bearer"} if status == 401 else None
-    return JSONResponse(_error_body(error.code, error.message), status, headers)
+    return JSONResponse(_error_body(error.code, error.message), status, _error_headers(error))
 
 
 def _handle_database_unavailable(_: Request, error: Exception) -> JSONResponse:
@@ -48,14 +61,19 @@ def _handle_database_unavailable(_: Request, error: Exception) -> JSONResponse:
     )
 
 
-def create_base_app(title: str, database: Database) -> FastAPI:
+def create_base_app(title: str, database: Database, metrics_port: int) -> FastAPI:
+    registry = CollectorRegistry()
+
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
-        yield
+        with serve_metrics(registry, metrics_port):
+            yield
         database.dispose()
 
     app = FastAPI(title=title, version="1.0.0", lifespan=lifespan)
     app.state.database = database
+    app.state.registry = registry
+    app.add_middleware(HttpMetricsMiddleware, registry=registry)
     app.add_exception_handler(DomainError, _handle_domain_error)
     app.add_exception_handler(OperationalError, _handle_database_unavailable)
     app.add_exception_handler(PoolTimeoutError, _handle_database_unavailable)

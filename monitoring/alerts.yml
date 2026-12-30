@@ -1,0 +1,92 @@
+# critical: hay que atenderla en el momento. warning: puede esperar al horario laboral.
+# Los umbrales son puntos de partida; se ajustan con el tráfico real.
+groups:
+  - name: service
+    rules:
+      - alert: ProcessDown
+        expr: up == 0
+        for: 2m
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $labels.job }} no responde"
+          action: "Revisar sus logs y reiniciarlo. Si es el worker, los avisos se acumulan pero no se pierden."
+
+      - alert: DatabaseUnreachable
+        expr: intake_database_up == 0
+        for: 2m
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $labels.job }} no puede consultar Postgres"
+          action: "Revisar Postgres y sus conexiones. Los clientes reciben 503 y reenvían sin duplicar."
+
+      - alert: ApiErrors
+        expr: |
+          sum by (job) (rate(intake_http_requests_total{status=~"5.."}[5m]))
+            / sum by (job) (rate(intake_http_requests_total[5m])) > 0.05
+        for: 5m
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $labels.job }} falla en {{ $value | humanizePercentage }} de las peticiones"
+          action: "Buscar la ruta con más errores y revisar los logs y el último despliegue."
+
+      - alert: ApiSlow
+        expr: |
+          histogram_quantile(0.95,
+            sum by (job, le) (rate(intake_http_request_duration_seconds_bucket[5m]))) > 1
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "El 5% más lento de {{ $labels.job }} tarda más de {{ $value | humanizeDuration }}"
+          action: "Revisar consultas lentas y conexiones en Postgres."
+
+      - alert: CompanyRateLimited
+        expr: sum by (company_id) (rate(intake_rate_limited_requests_total[5m])) > 1
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "La empresa {{ $labels.company_id }} rebasa su límite de peticiones"
+          action: "Confirmar con el cliente si es un reenvío descontrolado o necesita un límite mayor."
+
+  - name: expenses
+    rules:
+      - alert: ExpensesNotTaken
+        expr: intake_expenses_oldest_age_seconds{status="received"} > 3600
+        for: 5m
+        labels: { severity: critical }
+        annotations:
+          summary: "Hay gastos esperando desde hace {{ $value | humanizeDuration }}"
+          action: "Revisar que el proceso de facturación esté tomando gastos."
+
+      - alert: ExpensesStuck
+        expr: intake_expenses_oldest_age_seconds{status="processing"} > 1800
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "Hay gastos en proceso desde hace {{ $value | humanizeDuration }}"
+          action: "Confirmar que no exista la factura antes de regresar cada gasto a received."
+
+  - name: webhooks
+    rules:
+      - alert: WebhooksLate
+        expr: intake_webhook_delay_seconds > 300
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "Avisos de {{ $labels.company_id }} con {{ $value | humanizeDuration }} de atraso"
+          action: "Si son varias empresas, revisar el worker. Si es una, su servidor responde lento."
+
+      - alert: ClientWebhookDown
+        expr: intake_webhook_consecutive_failures >= 10
+        for: 15m
+        labels: { severity: warning }
+        annotations:
+          summary: "El webhook de {{ $labels.company_id }} lleva {{ $value }} fallas seguidas"
+          action: "Avisar al cliente. Hay casi 3 días de reintentos antes de darse por vencido."
+
+      - alert: WebhooksNotDelivered
+        expr: intake_webhook_events_failed > 0
+        for: 1m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $value }} avisos de {{ $labels.company_id }} agotaron sus intentos"
+          action: "Pedir al cliente que revise su servidor y reenvíe los avisos o reconcilie con updated_since."

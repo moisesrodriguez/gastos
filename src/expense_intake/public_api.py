@@ -6,12 +6,13 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, FastAPI, Query, Request, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from prometheus_client import Counter
 from pydantic import BaseModel, ConfigDict
 
 from expense_intake import companies
 from expense_intake.config import PublicApiSettings
-from expense_intake.db import Database
-from expense_intake.errors import UnauthorizedError
+from expense_intake.db import Database, set_company
+from expense_intake.errors import RateLimitedError, UnauthorizedError
 from expense_intake.expenses import service as expense_service
 from expense_intake.expenses.schemas import (
     ExpenseCorrection,
@@ -21,6 +22,7 @@ from expense_intake.expenses.schemas import (
     ExpensePage,
 )
 from expense_intake.http import create_base_app, get_database
+from expense_intake.rate_limit import RateLimit, take_token
 from expense_intake.webhooks import service as webhook_service
 from expense_intake.webhooks.schemas import (
     ConfiguredWebhookOut,
@@ -38,17 +40,31 @@ DatabaseDep = Annotated[Database, Depends(get_database)]
 
 
 def get_company_id(
+    request: Request,
     database: DatabaseDep,
     credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)],
 ) -> UUID:
     if credentials is None:
         raise UnauthorizedError("missing_api_key", "Falta el header Authorization: Bearer.")
     with database.transaction() as session:
-        return companies.authenticate(session, credentials.credentials)
+        company_id = companies.authenticate(session, credentials.credentials)
+        set_company(session, company_id)
+        try:
+            take_token(session, company_id, request.app.state.rate_limit)
+        except RateLimitedError:
+            request.app.state.rate_limited.labels(str(company_id)).inc()
+            raise
+    return company_id
 
 
 CompanyIdDep = Annotated[UUID, Depends(get_company_id)]
-router = APIRouter(prefix="/v1")
+router = APIRouter(
+    prefix="/v1",
+    responses={
+        401: {"description": "API key ausente, inválida o revocada"},
+        429: {"description": "Límite de peticiones; espera lo que indica Retry-After"},
+    },
+)
 
 
 class CompanyOut(BaseModel):
@@ -192,8 +208,17 @@ def resend_webhook_event(
 
 def create_app(settings: PublicApiSettings | None = None) -> FastAPI:
     settings = settings or PublicApiSettings()
-    app = create_base_app("Zumma · Recepción de gastos", Database(settings.url))
+    app = create_base_app(
+        "Zumma · Recepción de gastos", Database(settings.url), settings.metrics_port
+    )
+    app.state.rate_limited = Counter(
+        "intake_rate_limited_requests",
+        "Requests rejected by the rate limit",
+        ["company_id"],
+        registry=app.state.registry,
+    )
     app.state.settings = settings
+    app.state.rate_limit = RateLimit(settings.rate_limit_per_second, settings.rate_limit_burst)
     app.state.cipher = SecretCipher(settings.webhook_encryption_key)
     app.include_router(router)
     return app

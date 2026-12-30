@@ -18,6 +18,18 @@ class Base(DeclarativeBase):
     type_annotation_map = {dt.datetime: DateTime(timezone=True)}
 
 
+def set_company(session: Session, company_id: UUID) -> None:
+    """Expose one company to row-level security.
+
+    The setting is local to the transaction, so a pooled connection never
+    carries it over to the next request.
+    """
+    session.execute(
+        text("SELECT set_config('app.company_id', :company_id, true)"),
+        {"company_id": str(company_id)},
+    )
+
+
 class Database:
     def __init__(self, url: URL) -> None:
         self._engine = create_engine(
@@ -40,16 +52,9 @@ class Database:
 
     @contextmanager
     def company_transaction(self, company_id: UUID) -> Iterator[Session]:
-        """Open a transaction where row-level security only exposes one company.
-
-        The setting is local to the transaction, so a pooled connection never
-        carries it over to the next request.
-        """
+        """Open a transaction where row-level security only exposes one company."""
         with self.transaction() as session:
-            session.execute(
-                text("SELECT set_config('app.company_id', :company_id, true)"),
-                {"company_id": str(company_id)},
-            )
+            set_company(session, company_id)
             yield session
 
     def dispose(self) -> None:

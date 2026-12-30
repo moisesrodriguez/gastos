@@ -1,6 +1,7 @@
 """Tests run against a disposable Postgres, using the same roles as production."""
 
 import secrets
+import socket
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -46,6 +47,9 @@ def settings_values() -> Iterator[dict]:
         "internal_api_token": secrets.token_urlsafe(),
         "webhook_encryption_key": Fernet.generate_key().decode(),
         "allow_insecure_webhook_urls": True,
+        # High enough to stay out of the way; its own tests lower it.
+        "rate_limit_per_second": 10_000,
+        "rate_limit_burst": 10_000,
     }
     container = PostgresContainer(
         POSTGRES_IMAGE,
@@ -152,6 +156,13 @@ def make_receiver() -> Iterator[Callable[[], Receiver]]:
     for server in servers:
         server.shutdown()
         server.server_close()
+
+
+@pytest.fixture
+def unused_port() -> int:
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
 
 
 @pytest.fixture(autouse=True)

@@ -1,6 +1,6 @@
 """Settings, split per process so each one only needs its own credentials."""
 
-from pydantic import SecretStr
+from pydantic import PositiveFloat, PositiveInt, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy import URL
 
@@ -63,7 +63,13 @@ class AdminSettings(DatabaseSettings):
         }
 
 
-class WebhookSettings(DatabaseSettings):
+class ServiceSettings(DatabaseSettings):
+    """Long-running processes."""
+
+    metrics_port: int = 9100
+
+
+class WebhookSettings(ServiceSettings):
     webhook_encryption_key: SecretStr
     # Local use only: accepts http and private addresses.
     allow_insecure_webhook_urls: bool = False
@@ -71,13 +77,16 @@ class WebhookSettings(DatabaseSettings):
 
 class PublicApiSettings(WebhookSettings):
     public_db_password: SecretStr
+    # Per company. At this rate, 20,000 expenses held back by an outage take 7 minutes.
+    rate_limit_per_second: PositiveFloat = 50
+    rate_limit_burst: PositiveInt = 100
 
     @property
     def url(self) -> URL:
         return self.database_url(PUBLIC_ROLE, self.public_db_password)
 
 
-class InternalApiSettings(DatabaseSettings):
+class InternalApiSettings(ServiceSettings):
     internal_db_password: SecretStr
     internal_api_token: SecretStr
 

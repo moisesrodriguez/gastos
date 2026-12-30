@@ -1,0 +1,54 @@
+# promtool test rules alerts.test.yml
+rule_files: [alerts.yml]
+evaluation_interval: 1m
+
+tests:
+  - name: healthy system stays quiet
+    interval: 1m
+    input_series:
+      - { series: 'up{job="worker"}', values: "1x60" }
+      - { series: 'intake_database_up{job="worker"}', values: "1x60" }
+      - { series: 'intake_http_requests_total{job="public-api",status="201"}', values: "0+600x60" }
+      - { series: 'intake_http_requests_total{job="public-api",status="500"}', values: "0+6x60" }
+      - { series: 'intake_http_request_duration_seconds_bucket{job="public-api",le="0.1"}', values: "0+600x60" }
+      - { series: 'intake_http_request_duration_seconds_bucket{job="public-api",le="+Inf"}', values: "0+606x60" }
+      - { series: 'intake_rate_limited_requests_total{company_id="a"}', values: "0+5x60" }
+      - { series: 'intake_expenses_oldest_age_seconds{status="received"}', values: "3000x60" }
+      - { series: 'intake_expenses_oldest_age_seconds{status="processing"}', values: "600x60" }
+      - { series: 'intake_webhook_delay_seconds{company_id="a"}', values: "20x60" }
+      - { series: 'intake_webhook_consecutive_failures{company_id="a"}', values: "9x60" }
+    promql_expr_test:
+      - { expr: "count(ALERTS)", eval_time: 60m, exp_samples: [] }
+
+  - name: every problem raises its alert
+    interval: 1m
+    input_series:
+      - { series: 'up{job="worker"}', values: "0x60" }
+      - { series: 'intake_database_up{job="worker"}', values: "0x60" }
+      - { series: 'intake_http_requests_total{job="public-api",status="201"}', values: "0+90x60" }
+      - { series: 'intake_http_requests_total{job="public-api",status="503"}', values: "0+10x60" }
+      - { series: 'intake_http_request_duration_seconds_bucket{job="public-api",le="1"}', values: "0+50x60" }
+      - { series: 'intake_http_request_duration_seconds_bucket{job="public-api",le="2.5"}', values: "0+100x60" }
+      - { series: 'intake_http_request_duration_seconds_bucket{job="public-api",le="+Inf"}', values: "0+100x60" }
+      - { series: 'intake_rate_limited_requests_total{company_id="a"}', values: "0+600x60" }
+      - { series: 'intake_expenses_oldest_age_seconds{status="received"}', values: "3700x60" }
+      - { series: 'intake_expenses_oldest_age_seconds{status="processing"}', values: "1900x60" }
+      - { series: 'intake_webhook_delay_seconds{company_id="a"}', values: "400x60" }
+      - { series: 'intake_webhook_consecutive_failures{company_id="a"}', values: "10x60" }
+      - { series: 'intake_webhook_events_failed{company_id="a"}', values: "2x60" }
+    promql_expr_test:
+      # Problems must last before anyone is notified.
+      - { expr: 'count(ALERTS{alertstate="firing"})', eval_time: 0m, exp_samples: [] }
+      - expr: 'count by (alertname) (ALERTS{alertstate="firing"})'
+        eval_time: 30m
+        exp_samples:
+          - { labels: '{alertname="ProcessDown"}', value: 1 }
+          - { labels: '{alertname="DatabaseUnreachable"}', value: 1 }
+          - { labels: '{alertname="ApiErrors"}', value: 1 }
+          - { labels: '{alertname="ApiSlow"}', value: 1 }
+          - { labels: '{alertname="CompanyRateLimited"}', value: 1 }
+          - { labels: '{alertname="ExpensesNotTaken"}', value: 1 }
+          - { labels: '{alertname="ExpensesStuck"}', value: 1 }
+          - { labels: '{alertname="WebhooksLate"}', value: 1 }
+          - { labels: '{alertname="ClientWebhookDown"}', value: 1 }
+          - { labels: '{alertname="WebhooksNotDelivered"}', value: 1 }

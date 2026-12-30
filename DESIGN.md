@@ -25,7 +25,7 @@ Las tres decisiones principales:
 
 **Capacidad.** Si 20% del mes llega en un día hábil de 8 horas, son 20,000 gastos, unos 0.7 por segundo. Con 20 clientes iguales serían unos 14 por segundo y 24 millones de gastos al año.
 
-En una prueba corta en una laptop, con una sola instancia de cada proceso, el API recibió unos 300 gastos por segundo y el worker entregó 57 avisos por segundo a una empresa, con otros 20,000 pendientes de otra. Falta repetirla en la infraestructura real.
+En una prueba corta en una laptop, con una sola instancia de cada proceso y el límite por empresa elevado para medir, el API recibió unos 300 gastos por segundo y el worker entregó 57 avisos por segundo a una empresa, con otros 20,000 pendientes de otra. Falta repetirla en la infraestructura real.
 
 **Fuera de alcance:** obtener la factura, interfaz web, carga por archivo, cancelar gastos y rotar el secreto del webhook. Lo último queda pendiente: mientras tanto, un secreto filtrado se reemplaza a mano.
 
@@ -116,6 +116,14 @@ El cliente conserva el mismo `external_id` al corregir un gasto en su sistema, a
 | Sin respuesta, `429` o `5xx` | Reintentar con espera creciente. En `429`, respetar `Retry-After` |
 | `401`, `404`, `409` o `422` | No reintentar igual: hay que corregir la petición |
 
+### Límite de peticiones
+
+Cada empresa puede hacer 50 peticiones por segundo, con ráfagas de hasta 100. Al pasarse recibe `429` con `Retry-After`. A ese ritmo, 20,000 gastos detenidos por una caída entran en unos 7 minutos.
+
+- **Es por empresa y no por API key**, para que emitir otra key no aumente el límite.
+- **El contador vive en Postgres**, así que es exacto con varias instancias del API y no agrega otra pieza. Cuesta una escritura ligera por petición, en una tabla que no se respalda.
+- **Las peticiones sin API key válida no se cuentan aquí.** Un ataque de ese tipo se frena por IP en el gateway.
+
 ### Listar y reconciliar
 
 La lista se pagina con cursor sobre `(created_at, id)`: 50 por página, máximo 200. A diferencia de un `OFFSET`, no se vuelve más lenta en páginas profundas ni repite filas cuando entran gastos nuevos.
@@ -129,6 +137,7 @@ Con `updated_since`, el orden y el cursor cambian a `(updated_at, id)` ascendent
 | `companies` | `id`, `name` |
 | `api_keys` | `company_id`, `key_hash`, `prefix`, `revoked_at` |
 | `expenses` | `id`, `company_id`, `external_id`, `merchant`, `amount`, `currency`, `date`, `status`, `version`, `invoice_id`, `error_code`, `error_message`, `created_at`, `updated_at` |
+| `rate_limits` | `company_id`, `tokens`, `refilled_at` |
 | `webhook_endpoints` | `company_id`, `url`, `secret_encrypted`, `consecutive_failures` |
 | `webhook_events` | `id`, `company_id`, `expense_id`, `type`, `payload`, `status`, `attempts`, `next_attempt_at`, `locked_until`, `last_status_code`, `last_error`, `delivered_at` |
 
@@ -240,14 +249,39 @@ El cliente decide a qué URL llamamos, y podría apuntar a nuestra red interna (
 
 ## 8. Operación
 
-**Alertas principales:**
+### Métricas
 
-- Antigüedad del aviso pendiente más viejo.
-- Avisos en `failed`, por empresa.
-- Gastos que llevan demasiado tiempo en `received` o `processing`.
-- Errores `5xx` y latencia del API.
+Cada proceso publica sus métricas en formato Prometheus, en un puerto interno distinto al del API. Así `/metrics` no queda expuesto a los clientes y ningún proceso necesita permisos nuevos: el worker mide los avisos y la API interna mide los gastos.
 
-**Si algo falla:**
+| Qué se mide | Proceso |
+|---|---|
+| Peticiones, errores y latencia por ruta | API pública e interna |
+| Peticiones rechazadas por límite, por empresa | API pública |
+| Gastos en espera y antigüedad del más viejo, por estado | API interna |
+| Avisos pendientes, atrasados y fallidos, y fallas seguidas, por empresa | Worker |
+
+- **El atraso de un aviso se cuenta desde que debía salir, no desde que se creó.** Uno que espera su siguiente reintento es viejo a propósito y no indica un problema nuestro.
+- Las métricas llevan identificadores de empresa, nunca datos fiscales ni identificadores de gastos.
+
+### Alertas
+
+| Alerta | Se dispara cuando | Prioridad |
+|---|---|---|
+| Proceso caído o sin acceso a Postgres | 2 minutos sin responder | Inmediata |
+| Errores del API | Más de 5% de respuestas `5xx` durante 5 minutos | Inmediata |
+| Gastos sin tomar | El más viejo lleva más de 1 hora en `received` | Inmediata |
+| Gastos atorados | El más viejo lleva más de 30 minutos en `processing` | Horario laboral |
+| API lenta | El 5% más lento tarda más de 1 segundo durante 10 minutos | Horario laboral |
+| Avisos atrasados | Más de 5 minutos después de cuando debían salir | Horario laboral |
+| Webhook de un cliente caído | 10 fallas seguidas durante 15 minutos | Horario laboral |
+| Avisos sin entregar | Alguno agotó sus intentos en los últimos 7 días | Horario laboral |
+| Empresa limitada | Más de 1 rechazo por segundo durante 10 minutos | Horario laboral |
+
+La alerta de webhook caído existe para avisar al cliente mientras aún quedan reintentos, no cuando ya se agotaron. Los umbrales son puntos de partida: los de gastos dependen del tiempo de facturación que se acuerde (sección 12).
+
+Falta definir a dónde llegan las alertas. Hoy se ven en Prometheus.
+
+### Si algo falla
 
 | Falla | Efecto |
 |---|---|
@@ -256,7 +290,7 @@ El cliente decide a qué URL llamamos, y podría apuntar a nuestra red interna (
 | Se cae el proceso de facturación | Los gastos se siguen recibiendo y quedan en `received` |
 | Se restaura un respaldo | Pueden perderse los últimos minutos, incluso gastos ya confirmados. Se pide al cliente reenviar ese periodo; lo que sí se conservó no se duplica |
 
-Antes de producción: respaldos con recuperación a un punto en el tiempo, una restauración probada y límite de peticiones por API key en el gateway.
+Antes de producción: respaldos con recuperación a un punto en el tiempo, una restauración probada y límite de peticiones por IP en el gateway.
 
 ## 9. Pruebas
 
@@ -264,6 +298,8 @@ Antes de producción: respaldos con recuperación a un punto en el tiempo, una r
 - **Duplicados:** reenvío igual, reenvío con cambios, datos equivalentes y envíos simultáneos.
 - **Estados:** transiciones válidas e inválidas, dos procesos sobre el mismo gasto, corrección de un error, y estado y evento guardados juntos.
 - **Fechas y reconciliación:** límite de la tolerancia de un día y gastos que cambian durante la paginación.
+- **Límite de peticiones:** ráfaga, recuperación, peticiones simultáneas y una empresa que no afecta a otra.
+- **Alertas:** cada regla se dispara con su problema, no lo hace en un sistema sano y usa métricas que existen.
 - **Webhooks:** servidor caído, lento y recuperado, con sus pendientes adelantados; worker interrumpido; un cliente lento junto a uno sano.
 
 Los tests corren contra Postgres real, porque RLS, bloqueos y restricciones son parte de la solución.
@@ -288,6 +324,9 @@ Para revertir, se pausa el envío del cliente o se revoca su API key. Los gastos
 3. Consulta con filtros y paginación.
 4. Cambios de estado, corrección de errores y outbox, con un simulador de facturación.
 5. Webhooks con firma y reintentos, y un receptor de prueba que falla a propósito.
+6. Límite de peticiones por empresa.
+7. Métricas de cada proceso.
+8. Alertas.
 
 El aislamiento va primero porque agregarlo después obligaría a revisar todo lo anterior.
 

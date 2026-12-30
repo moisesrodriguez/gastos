@@ -4,10 +4,13 @@ import asyncio
 import logging
 import signal
 
+from prometheus_client import CollectorRegistry, Counter
 from sqlalchemy.exc import SQLAlchemyError
 
 from expense_intake.config import WorkerSettings
 from expense_intake.db import Database
+from expense_intake.metrics import DatabaseCollector, serve_metrics
+from expense_intake.webhooks.metrics import measure_webhooks
 from expense_intake.webhooks.models import EventStatus
 from expense_intake.webhooks.queue import Claim, WebhookQueue
 from expense_intake.webhooks.security import SecretCipher
@@ -17,14 +20,27 @@ logger = logging.getLogger(__name__)
 
 MAX_CONCURRENT_DELIVERIES = 50
 POLL_SECONDS = 1.0
+LEASE_LOST = "lease_lost"
 
 
 class WebhookWorker:
-    def __init__(self, queue: WebhookQueue, sender: WebhookSender, cipher: SecretCipher) -> None:
+    def __init__(
+        self,
+        queue: WebhookQueue,
+        sender: WebhookSender,
+        cipher: SecretCipher,
+        registry: CollectorRegistry,
+    ) -> None:
         self._queue = queue
         self._sender = sender
         self._cipher = cipher
         self._deliveries: set[asyncio.Task[None]] = set()
+        self._attempts = Counter(
+            "intake_webhook_attempts",
+            "Delivery attempts, by the status they left the event in",
+            ["company_id", "status"],
+            registry=registry,
+        )
 
     async def run(self, stop: asyncio.Event) -> None:
         """Deliver until asked to stop, then wait for what is already being sent."""
@@ -68,13 +84,15 @@ class WebhookWorker:
             # The lease expires and the event is tried again.
             logger.exception("could not finish event %s", claim.event_id)
             return
+        outcome = status or LEASE_LOST
+        self._attempts.labels(str(claim.company_id), outcome).inc()
         logger.log(
             logging.ERROR if status == EventStatus.FAILED else logging.INFO,
             "event=%s company=%s attempt=%s status=%s http=%s error=%s",
             claim.event_id,
             claim.company_id,
             claim.attempt,
-            status or "lease_lost",
+            outcome,
             result.status_code,
             result.error,
         )
@@ -88,14 +106,18 @@ async def _run(settings: WorkerSettings) -> None:
 
     database = Database(settings.url)
     sender = WebhookSender(allow_insecure=settings.allow_insecure_webhook_urls)
+    registry = CollectorRegistry()
+    registry.register(DatabaseCollector(database, measure_webhooks))
     worker = WebhookWorker(
         WebhookQueue(database, settings.webhook_retry_delays_seconds),
         sender,
         SecretCipher(settings.webhook_encryption_key),
+        registry,
     )
     logger.info("worker started")
     try:
-        await worker.run(stop)
+        with serve_metrics(registry, settings.metrics_port):
+            await worker.run(stop)
     finally:
         await sender.close()
         database.dispose()

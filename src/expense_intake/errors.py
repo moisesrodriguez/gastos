@@ -22,3 +22,9 @@ class ConflictError(DomainError):
 
 class InvalidInputError(DomainError):
     pass
+
+
+class RateLimitedError(DomainError):
+    def __init__(self, retry_after_seconds: int) -> None:
+        super().__init__("rate_limited", "Demasiadas peticiones. Espera antes de reintentar.")
+        self.retry_after_seconds = retry_after_seconds

@@ -12,9 +12,11 @@ from expense_intake.config import InternalApiSettings
 from expense_intake.db import Database
 from expense_intake.errors import UnauthorizedError
 from expense_intake.expenses import service as expense_service
+from expense_intake.expenses.metrics import measure_expenses
 from expense_intake.expenses.models import ExpenseStatus
 from expense_intake.expenses.schemas import ExpenseOut, StatusChangeIn
 from expense_intake.http import create_base_app, get_database
+from expense_intake.metrics import DatabaseCollector
 from expense_intake.pagination import PageParams
 
 bearer = HTTPBearer(auto_error=False, description="Token interno")
@@ -84,7 +86,10 @@ def change_status(
 
 def create_app(settings: InternalApiSettings | None = None) -> FastAPI:
     settings = settings or InternalApiSettings()
-    app = create_base_app("Zumma · API interna de facturación", Database(settings.url))
+    app = create_base_app(
+        "Zumma · API interna de facturación", Database(settings.url), settings.metrics_port
+    )
+    app.state.registry.register(DatabaseCollector(app.state.database, measure_expenses))
     app.state.settings = settings
     app.include_router(router)
     return app
